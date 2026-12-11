@@ -307,3 +307,277 @@ fn capture_dpi_scales() {
         eprintln!("wrote {path}");
     }
 }
+
+fn laid_out_zh(
+    engine: &crate::text::DWriteTextEngine,
+    s: &str,
+    font_size: f32,
+    color: Color,
+) -> (
+    std::sync::Arc<AttributedText>,
+    nsh_core::TextLayout,
+    Size<Points>,
+) {
+    let text = Arc::new(AttributedText {
+        text: s.into(),
+        spans: vec![TextSpan {
+            start: 0,
+            end: s.encode_utf16().count() as u32,
+            style: ResolvedTextStyle {
+                font_size: Points(font_size),
+                color,
+                ..Default::default()
+            },
+        }],
+        locale: nsh_core::platform::Locale::parse("zh-CN"),
+        ..Default::default()
+    });
+    let prepared = engine.prepare(&text);
+    let measured = engine.measure(&prepared, None);
+    let layout = engine.layout(&prepared, measured);
+    (text, layout, measured)
+}
+
+/// Focused Chinese + Latin clarity scene: light & dark panels, 12/13/14/16pt,
+/// with both integer-X (`16.0`) and half-pixel-X (`16.5`) text lines.
+fn clarity_scene() -> (Rc<Surface>, (f32, f32)) {
+    let dims = (640.0, 480.0);
+    let surface = Surface::new(Default::default());
+    let engine = crate::text::DWriteTextEngine::new("Microsoft YaHei UI".into());
+    let root = view(
+        Some(&surface.root),
+        2,
+        ViewKind::View,
+        rect(0.0, 0.0, dims.0, dims.1),
+    );
+    root.state_mut().style.background_color = Color::rgba(244, 245, 247, 255);
+
+    let next_id = std::cell::Cell::new(10 as NodeId);
+    let add_text = |parent: &NshView, s: &str, at: (f32, f32), size: f32, color: Color| {
+        let (text, layout, measured) = laid_out_zh(&engine, s, size, color);
+        let tv = view(
+            Some(parent),
+            next_id.get(),
+            ViewKind::Text,
+            rect(at.0, at.1, measured.width.0 + 4.0, measured.height.0 + 2.0),
+        );
+        next_id.set(next_id.get() + 1);
+        crate::text::set(&tv, &text, &layout, Bounds::new(Point::default(), measured));
+    };
+
+    let panels = [
+        (
+            12.0f32,
+            Color::rgba(255, 255, 255, 255),
+            Color::rgba(24, 24, 28, 255),
+            Color::rgba(96, 100, 108, 255),
+            "Light",
+        ),
+        (
+            246.0f32,
+            Color::rgba(24, 25, 28, 255),
+            Color::rgba(236, 238, 242, 255),
+            Color::rgba(156, 162, 174, 255),
+            "Dark",
+        ),
+    ];
+
+    for (panel_y, bg, fg, dim, label) in panels {
+        let panel = view(
+            Some(&root),
+            next_id.get(),
+            ViewKind::View,
+            rect(12.0, panel_y, dims.0 - 24.0, 222.0),
+        );
+        next_id.set(next_id.get() + 1);
+        panel.state_mut().style.background_color = bg;
+
+        let mut y = 10.0f32;
+        for size in [12.0f32, 13.0, 14.0, 16.0] {
+            add_text(
+                &panel,
+                &format!("{label} {size:.0}px x=16.0 开机自动启动 创建节点并复制 最藏盘置模 Il1|刂"),
+                (16.0, y),
+                size,
+                fg,
+            );
+            y += size + 8.0;
+            add_text(
+                &panel,
+                &format!("{label} {size:.0}px x=16.5 开机自动启动 创建节点并复制 最藏盘置模 Il1|刂"),
+                (16.5, y),
+                size,
+                if (size - 13.0).abs() < 0.1 { dim } else { fg },
+            );
+            y += size + 10.0;
+        }
+    }
+
+    (surface, dims)
+}
+
+/// Counts non-background pixels and ClearType-fringed pixels (`max-min > 25`)
+/// within a pixel rectangle of an RGBA buffer.
+fn measure_region(
+    rgba: &[u8],
+    stride_px: u32,
+    height_px: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    bg: [u8; 3],
+) -> (usize, usize, u8) {
+    let mut ink = 0usize;
+    let mut colored = 0usize;
+    let mut max_chroma = 0u8;
+    let x_end = (x0 + w).min(stride_px);
+    let y_end = (y0 + h).min(height_px);
+    for y in y0..y_end {
+        for x in x0..x_end {
+            let i = ((y * stride_px + x) * 4) as usize;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            let dr = r.abs_diff(bg[0]);
+            let dg = g.abs_diff(bg[1]);
+            let db = b.abs_diff(bg[2]);
+            if dr.max(dg).max(db) > 10 {
+                ink += 1;
+                let chroma = r.max(g).max(b) - r.min(g).min(b);
+                if chroma > max_chroma {
+                    max_chroma = chroma;
+                }
+                if chroma > 25 {
+                    colored += 1;
+                }
+            }
+        }
+    }
+    (ink, colored, max_chroma)
+}
+
+/// A/B captures for Windows text clarity (DirectWrite rendering mode, ClearType,
+/// and glyph-run X snapping) at 100% / 125% / 150% DPI into `NSH_CAPTURE_DIR`.
+#[test]
+#[ignore = "captures A/B text clarity images"]
+fn capture_text_clarity_ab() {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL,
+        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+    };
+
+    let Ok(gfx) = gfx::get() else {
+        panic!("gfx::get() failed on Windows runner");
+    };
+
+    crate::text::probe_recommended_modes("Microsoft YaHei UI");
+    crate::text::probe_recommended_modes("Microsoft YaHei");
+    crate::text::probe_recommended_modes("Segoe UI");
+
+    let dir = std::env::var("NSH_CAPTURE_DIR")
+        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let variants = [
+        (
+            "01_main_symmetric_gray",
+            crate::text::TestRenderOverride {
+                mode: DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                cleartype: false,
+                snap_x: false,
+            },
+        ),
+        (
+            "02_symmetric_gray_snapx",
+            crate::text::TestRenderOverride {
+                mode: DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                cleartype: false,
+                snap_x: true,
+            },
+        ),
+        (
+            "03_default_gray_snapx",
+            crate::text::TestRenderOverride {
+                mode: DWRITE_RENDERING_MODE_DEFAULT,
+                cleartype: false,
+                snap_x: true,
+            },
+        ),
+        (
+            "04_natural_gray_snapx",
+            crate::text::TestRenderOverride {
+                mode: DWRITE_RENDERING_MODE_NATURAL,
+                cleartype: false,
+                snap_x: true,
+            },
+        ),
+        (
+            "05_default_cleartype_snapx",
+            crate::text::TestRenderOverride {
+                mode: DWRITE_RENDERING_MODE_DEFAULT,
+                cleartype: true,
+                snap_x: true,
+            },
+        ),
+    ];
+
+    for pct in [100u32, 125, 150] {
+        let scale = pct as f32 / 100.0;
+        let (surface, dims) = clarity_scene();
+        let px_size = (
+            (dims.0 * scale).round() as u32,
+            (dims.1 * scale).round() as u32,
+        );
+        surface.resized(px_size, scale);
+        let back = opaque_bitmap(&gfx, px_size);
+
+        for (name, ov) in variants {
+            crate::text::set_test_render_override(Some(ov));
+            draw_frame(&surface, &gfx, &back, scale, None);
+            let bgra = self::pixels(&gfx, &back, px_size);
+            let mut rgba = bgra;
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            let path = format!("{dir}/clarity_{pct}_{name}.png");
+            image::save_buffer(
+                &path,
+                &rgba,
+                px_size.0,
+                px_size.1,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+
+            let lx = (12.0 * scale).round() as u32;
+            let lw = ((dims.0 - 24.0) * scale).round() as u32;
+            let lh = (222.0 * scale).round() as u32;
+            let light_y = (12.0 * scale).round() as u32;
+            let dark_y = (246.0 * scale).round() as u32;
+            let (l_ink, l_col, l_chr) = measure_region(
+                &rgba,
+                px_size.0,
+                px_size.1,
+                lx,
+                light_y,
+                lw,
+                lh,
+                [255, 255, 255],
+            );
+            let (d_ink, d_col, d_chr) = measure_region(
+                &rgba,
+                px_size.0,
+                px_size.1,
+                lx,
+                dark_y,
+                lw,
+                lh,
+                [24, 25, 28],
+            );
+            eprintln!(
+                "metric pct={pct} variant={name} light(ink={l_ink}, colored={l_col}, max_chroma={l_chr}) dark(ink={d_ink}, colored={d_col}, max_chroma={d_chr})"
+            );
+        }
+    }
+
+    crate::text::set_test_render_override(None);
+}

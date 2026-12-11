@@ -3195,6 +3195,113 @@ thread_local! {
     /// Bumped whenever [`invalidate_rendering_params`] clears the cache so
     /// command-list caches (such as canvas recordings) know to re-record.
     static RENDERING_PARAMS_GENERATION: Cell<u64> = const { Cell::new(1) };
+    /// Optional test-only override for A/B rendering-mode and X-snapping captures.
+    #[cfg(test)]
+    static TEST_RENDER_OVERRIDE: Cell<Option<TestRenderOverride>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TestRenderOverride {
+    pub(crate) mode: windows::Win32::Graphics::DirectWrite::DWRITE_RENDERING_MODE,
+    pub(crate) cleartype: bool,
+    pub(crate) snap_x: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_render_override(ov: Option<TestRenderOverride>) {
+    TEST_RENDER_OVERRIDE.with(|slot| slot.set(ov));
+    invalidate_rendering_params();
+}
+
+#[cfg(test)]
+pub(crate) fn probe_recommended_modes(family: &str) {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_DEFAULT,
+    };
+
+    let factory = crate::gfx::dwrite();
+    let mut collection = None;
+    let _ = unsafe { factory.GetSystemFontCollection(&mut collection, false) };
+    let Some(collection) = collection else {
+        eprintln!("probe: no system font collection");
+        return;
+    };
+    let Some(font) = find_matching_font(&collection, family, 400, false) else {
+        eprintln!("probe: family `{family}` not found in system collection");
+        return;
+    };
+    let Ok(face) = (unsafe { font.CreateFontFace() }) else {
+        eprintln!("probe: failed to create font face for `{family}`");
+        return;
+    };
+    let Ok(base) = (unsafe { factory.CreateRenderingParams() }) else {
+        return;
+    };
+    let (base_gamma, base_contrast, base_ct, base_geom, base_mode) = unsafe {
+        (
+            base.GetGamma(),
+            base.GetEnhancedContrast(),
+            base.GetClearTypeLevel(),
+            base.GetPixelGeometry(),
+            base.GetRenderingMode(),
+        )
+    };
+    eprintln!(
+        "probe base params: gamma={base_gamma:.2} contrast={base_contrast:.2} ct={base_ct:.2} geom={base_geom:?} mode={base_mode:?} font_smoothing={}",
+        font_smoothing_enabled()
+    );
+    let gray_default: IDWriteRenderingParams = unsafe {
+        factory
+            .CreateCustomRenderingParams(
+                base_gamma.max(MIN_TEXT_GAMMA),
+                base_contrast.max(MIN_TEXT_CONTRAST),
+                base_contrast.max(MIN_TEXT_CONTRAST),
+                0.0,
+                DWRITE_PIXEL_GEOMETRY_FLAT,
+                DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_GRID_FIT_MODE_DEFAULT,
+            )
+            .unwrap()
+            .into()
+    };
+    let ct_default: IDWriteRenderingParams = unsafe {
+        factory
+            .CreateCustomRenderingParams(
+                base_gamma.max(MIN_TEXT_GAMMA),
+                base_contrast.max(MIN_TEXT_CONTRAST),
+                base_contrast.max(MIN_TEXT_CONTRAST),
+                1.0,
+                DWRITE_PIXEL_GEOMETRY_RGB,
+                DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_GRID_FIT_MODE_DEFAULT,
+            )
+            .unwrap()
+            .into()
+    };
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        for size in [10.0f32, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0] {
+            let m_gray = unsafe {
+                face.GetRecommendedRenderingMode(
+                    size,
+                    scale,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    &gray_default,
+                )
+            };
+            let m_ct = unsafe {
+                face.GetRecommendedRenderingMode(
+                    size,
+                    scale,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    &ct_default,
+                )
+            };
+            eprintln!(
+                "probe `{family}` scale={scale:.2} size={size:.0}pt => gray_default={m_gray:?} ct_default={m_ct:?}"
+            );
+        }
+    }
 }
 
 /// Drops the cached DirectWrite rendering params so the next frame picks up
@@ -3293,15 +3400,42 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
             if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
                 DWRITE_RENDERING_MODE_ALIASED
             } else {
+                #[cfg(test)]
+                if let Some(ov) = TEST_RENDER_OVERRIDE.with(Cell::get) {
+                    ov.mode
+                } else {
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+                }
+                #[cfg(not(test))]
                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
             };
+        #[cfg(test)]
+        let (cleartype_level, pixel_geometry) =
+            if let Some(ov) = TEST_RENDER_OVERRIDE.with(Cell::get)
+                && ov.cleartype
+            {
+                let ct = base.GetClearTypeLevel();
+                let geom = base.GetPixelGeometry();
+                if ct > 0.0 && geom != DWRITE_PIXEL_GEOMETRY_FLAT {
+                    (ct, geom)
+                } else {
+                    (
+                        1.0,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_PIXEL_GEOMETRY_RGB,
+                    )
+                }
+            } else {
+                (0.0, DWRITE_PIXEL_GEOMETRY_FLAT)
+            };
+        #[cfg(not(test))]
+        let (cleartype_level, pixel_geometry) = (0.0, DWRITE_PIXEL_GEOMETRY_FLAT);
         let custom = factory
             .CreateCustomRenderingParams(
                 gamma,
                 enhanced_contrast,
                 grayscale_contrast,
-                0.0,
-                DWRITE_PIXEL_GEOMETRY_FLAT,
+                cleartype_level,
+                pixel_geometry,
                 rendering_mode,
                 grid_fit_mode,
             )
@@ -3422,6 +3556,17 @@ impl Painter<'_> {
         }
     }
 
+    #[cfg(test)]
+    fn snap_x(&self, x: f32) -> f32 {
+        let t = &self.transform;
+        if t.M12.abs() < 1e-5 && t.M21.abs() < 1e-5 && t.M11.abs() > 1e-5 {
+            let dev_x = (t.M11 * x + t.M31) * self.scale;
+            (dev_x.round() / self.scale - t.M31) / t.M11
+        } else {
+            x
+        }
+    }
+
     fn color(&self, c: Color) -> &ID2D1SolidColorBrush {
         // SAFETY: a COM call on a live brush.
         unsafe { self.brush.SetColor(&crate::render::color_f(c)) };
@@ -3488,6 +3633,17 @@ impl Painter<'_> {
         };
         for run in &layout.runs {
             let baseline = self.snap_y(oy + run.baseline);
+            #[cfg(test)]
+            let run_x = if TEST_RENDER_OVERRIDE
+                .with(Cell::get)
+                .is_some_and(|ov| ov.snap_x)
+            {
+                self.snap_x(ox + run.x)
+            } else {
+                ox + run.x
+            };
+            #[cfg(not(test))]
+            let run_x = ox + run.x;
             let rtl = run.rtl();
             let n = run.glyphs.len();
             if let (Some(layers), None) = (&run.layers, over) {
@@ -3501,7 +3657,7 @@ impl Painter<'_> {
                             &l.advances,
                             &l.offsets,
                             run.bidi,
-                            ox + run.x + l.dx,
+                            run_x + l.dx,
                             baseline + l.dy,
                             l.color.unwrap_or(s.color),
                         );
@@ -3510,7 +3666,8 @@ impl Painter<'_> {
                 let hidden = |i: usize| style(run.indices[i]).hidden;
                 if !text.has_hidden() || !(0..n).any(hidden) {
                     draw_layers(s);
-                    self.decorate(s, &run.font, ox + run.left(), run.width(), baseline, None);
+                    let left = if rtl { run_x - run.width() } else { run_x };
+                    self.decorate(s, &run.font, left, run.width(), baseline, None);
                     continue;
                 }
                 // Hidden runs draw nothing, and a color layer's glyphs (in
@@ -3525,11 +3682,11 @@ impl Painter<'_> {
                         j += 1;
                     }
                     let w: f32 = run.advances[i..j].iter().sum();
-                    let left = if rtl { run.x - pen - w } else { run.x + pen };
+                    let left = if rtl { run_x - pen - w } else { run_x + pen };
                     if !h {
                         let s = style(run.indices[i]);
                         let size = run.font.size;
-                        let clip = rect_f(ox + left, baseline - 2.0 * size, w, 4.0 * size);
+                        let clip = rect_f(left, baseline - 2.0 * size, w, 4.0 * size);
                         // SAFETY: COM calls between BeginDraw and EndDraw,
                         // the clip popped after the layers are drawn.
                         unsafe {
@@ -3539,7 +3696,7 @@ impl Painter<'_> {
                         draw_layers(s);
                         // SAFETY: as above.
                         unsafe { self.dc.PopAxisAlignedClip() };
-                        self.decorate(s, &run.font, ox + left, w, baseline, None);
+                        self.decorate(s, &run.font, left, w, baseline, None);
                     }
                     pen += w;
                     i = j;
@@ -3556,7 +3713,7 @@ impl Painter<'_> {
                 }
                 let s = text.spans.get(span).map_or(&default, |s| &s.style);
                 let w: f32 = run.advances[i..j].iter().sum();
-                let origin = if rtl { run.x - pen } else { run.x + pen };
+                let origin = if rtl { run_x - pen } else { run_x + pen };
                 if s.hidden {
                     // Nothing of a hidden run is drawn, in a shadow's or an
                     // animated color either.
@@ -3571,12 +3728,12 @@ impl Painter<'_> {
                     &run.advances[i..j],
                     &run.offsets[i..j],
                     run.bidi,
-                    ox + origin,
+                    origin,
                     baseline,
                     over.unwrap_or(s.color),
                 );
                 let left = if rtl { origin - w } else { origin };
-                self.decorate(s, &run.font, ox + left, w, baseline, over);
+                self.decorate(s, &run.font, left, w, baseline, over);
                 pen += w;
                 i = j;
             }
